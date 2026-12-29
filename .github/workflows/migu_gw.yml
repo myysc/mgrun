@@ -1,0 +1,157 @@
+name: migu官网抓取
+
+on:
+  #schedule:
+    #- cron: 0 * * * *
+  workflow_dispatch:
+  repository_dispatch: # 允许外部触发,cf worker定时任务延迟在1分钟以内
+    types: [mgcron]
+
+jobs:
+  main:
+    name: update migu
+    runs-on: ubuntu-latest
+    timeout-minutes: 25 # 总超时
+    permissions:
+      contents: write  # 允许推送代码
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+        ref: main
+
+    - name: Setup Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.10'
+
+    - name: Install dependencies
+      run: |
+        python -m pip install --upgrade pip
+        pip install requests futures
+
+    - name: 清理旧数据 🗑️
+      run: |
+        # 删除 migugw 运行目录中的旧脚本与输出（保留目录本身）
+        if [ -d "${{ github.workspace }}/migugw" ]; then
+          rm -rf ${{ github.workspace }}/migugw/*
+          echo "已清理 migugw 目录"
+        fi
+
+    - name: Create necessary directories
+      run: |
+        mkdir -p ${{ github.workspace }}/migugw
+
+    - name: 从私库复制文件
+      run: |
+        set -e
+        # 克隆私库到临时目录
+        git clone --depth 1 https://x-access-token:${{ secrets.REPOMGTV }}@github.com/myysc/mgtv.git /tmp/private-repo
+
+        # 复制 MIGU.py 和 sort_m3u.py 文件
+        for f in MIGU.py sort_m3u.py; do
+          if [ -f "/tmp/private-repo/migugw/$f" ]; then
+            echo "复制 $f 文件..."
+            cp "/tmp/private-repo/migugw/$f" ${{ github.workspace }}/migugw/
+            echo "$f 已复制"
+          else
+            echo "错误: /tmp/private-repo/migugw/$f 不存在"
+            rm -rf /tmp/private-repo
+            exit 1
+          fi
+        done
+
+        # 清理临时目录
+        rm -rf /tmp/private-repo
+        echo "私库文件复制完成"
+
+    - name: fetch and modify with Retry
+      uses: nick-fields/retry@v4
+      with:
+        timeout_minutes: 10    # 单次尝试如果超过 10 分钟就判定为超时
+        max_attempts: 2       # 超时后重试 1 次
+        retry_on: timeout     # 只有在超时的时候才触发重试
+        retry_wait_seconds: 30   # 每次重试之间的等待间隔
+        command: |
+          python migugw/MIGU.py
+          python migugw/sort_m3u.py
+      env:
+        # 从 secrets 中读取 APIPOST_MACHINES 并传递给 Python 脚本，未配置则使用默认的备用值
+        APIPOST_MACHINES: ${{ secrets.APIPOST_MACHINES }}
+
+    - name: 推送输出文件到私库
+      run: |
+        # 检查是否有生成的文件需要推送
+        if [ -z "$(ls -A ${{ github.workspace }}/migugw 2>/dev/null)" ]; then
+          echo "警告: 没有生成任何文件，跳过推送"
+          exit 0
+        fi
+
+        echo "开始推送输出文件到私库..."
+
+        # 克隆私库到临时目录
+        git clone https://x-access-token:${{ secrets.REPOMGTV }}@github.com/myysc/mgtv.git /tmp/push-repo
+
+        # 进入私库目录
+        cd /tmp/push-repo
+
+        # 配置 git 用户信息
+        git config user.name "github-actions"
+        git config user.email "github-actions@users.noreply.github.com"
+
+        # 确保私库 migugw 目录存在（不清空，保留脚本）
+        if [ ! -d "/tmp/push-repo/migugw" ]; then
+          echo "migugw 目录不存在，将创建新目录"
+          mkdir -p /tmp/push-repo/migugw
+        else
+          echo "migugw 目录已存在，保留其中的脚本文件"
+        fi
+
+        # 仅复制输出文件（*.m3u 及常见的文本/JSON 输出），跳过 .py 脚本
+        echo "复制输出文件到私库..."
+        copied=0
+        for f in ${{ github.workspace }}/migugw/*; do
+          [ -e "$f" ] || continue
+          base="$(basename "$f")"
+          case "$base" in
+            *.py)
+              echo "  跳过脚本: $base"
+              ;;
+            *.m3u|*.m3u8|*.txt|*.json|*.log)
+              cp "$f" "/tmp/push-repo/migugw/$base"
+              echo "  已复制: $base"
+              copied=$((copied+1))
+              ;;
+            *)
+              echo "  跳过未知类型: $base"
+              ;;
+          esac
+        done
+
+        if [ "$copied" -eq 0 ]; then
+          echo "警告: 没有可推送的输出文件，跳过提交"
+          cd /
+          rm -rf /tmp/push-repo
+          exit 0
+        fi
+
+        echo "共复制 $copied 个输出文件，准备提交..."
+
+        # 添加文件到暂存区（仅 migugw 目录）
+        git add migugw/
+
+        # 检查是否有变更需要提交
+        if git diff --cached --quiet; then
+          echo "没有变更需要提交"
+        else
+          git commit -m "migugw更新 migu 输出 $(date '+%Y-%m-%d %H:%M:%S')"
+          echo "正在推送到私库..."
+          git push origin main
+          echo "文件已成功推送到私库"
+        fi
+
+        # 清理临时目录
+        cd /
+        rm -rf /tmp/push-repo
+        echo "推送任务完成"
