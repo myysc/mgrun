@@ -1,4 +1,4 @@
-name: migu官网抓取
+name: 咪咕官网抓取
 
 on:
   #schedule:
@@ -79,6 +79,34 @@ jobs:
       env:
         # 从 secrets 中读取 APIPOST_MACHINES 并传递给 Python 脚本，未配置则使用默认的备用值
         APIPOST_MACHINES: ${{ secrets.APIPOST_MACHINES }}
+
+    - name: 收集输出文件到 migugw 目录
+      run: |
+        set -e
+        echo "当前工作区内容:"
+        ls -la ${{ github.workspace }}
+
+        # 原脚本会把 migu.m3u、cctv.migu.m3u 等输出到工作区根目录（或脚本目录的上级）
+        # 这里统一把工作区根目录下的 *.m3u / *.m3u8 移入 migugw 目录
+        shopt -s nullglob
+        for f in ${{ github.workspace }}/*.m3u ${{ github.workspace }}/*.m3u8; do
+          base="$(basename "$f")"
+          # 避免覆盖刚复制进来的脚本目录同名文件（不会发生，脚本是 .py）
+          mv -f "$f" "${{ github.workspace }}/migugw/$base"
+          echo "已移动根目录产物: $base -> migugw/"
+        done
+
+        # 兜底：若脚本把输出放在仓库根目录的上上级（../），也尝试收集
+        for f in ../*.m3u ../*.m3u8; do
+          [ -e "$f" ] || continue
+          base="$(basename "$f")"
+          mv -f "$f" "${{ github.workspace }}/migugw/$base"
+          echo "已移动上级目录产物: $base -> migugw/"
+        done
+        shopt -u nullglob
+
+        echo "migugw 目录当前内容:"
+        ls -la ${{ github.workspace }}/migugw
 
     - name: 推送输出文件到私库
       run: |
